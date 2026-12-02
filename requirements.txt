@@ -1,0 +1,6 @@
+# Image preprocessing and PGM dataset generation (scripts/prepare_datasets.py)
+pillow>=10.0.0
+
+# Uncomment when adding benchmark analysis & plotting scripts:
+# numpy>=1.26.0
+# matplotlib>=3.8.0
