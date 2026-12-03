@@ -1,176 +1,196 @@
 """
-Automated Benchmark Runner for CDA 4125 Parallel Image Processing
-===============================================================
+Unified Benchmark Runner for CDA 4125 (Sequential, OpenMP, and CUDA)
+====================================================================
 
-Executes the compiled C/OpenMP benchmark binary across:
-  - Image classes: portrait, landscape
-  - Resolutions:   512x512, 1024x1024
-  - Operations:    Gaussian blur (scale=1.0), Nearest-Neighbor scale (0.5x, 2.0x)
-  - Modes:         Sequential (p=1) and OpenMP (p={1, 2, 4, 8}, static vs. dynamic)
+Runs CPU/OpenMP or CUDA sweeps, exports timing CSVs, and saves representative
+processed output images as PNGs in results/images/.
 
-Usage (from repository root):
-    python scripts/run_benchmarks.py
-    python scripts/run_benchmarks.py --binary ./bench_cpu --out results/raw_timings.csv
+Usage:
+    python scripts/run_benchmarks.py --target cpu  --binary ./bench_cpu --out results/cpu_timings.csv
+    python scripts/run_benchmarks.py --target cuda --binary ./bench_gpu --out results/cuda_timings.csv
 """
 
 import argparse
 import csv
 import re
 import subprocess
-import sys
 from pathlib import Path
+from PIL import Image
 
 IMAGE_CLASSES = ["portrait", "landscape"]
 RESOLUTIONS = [512, 1024]
 THREAD_COUNTS = [1, 2, 4, 8]
 SCHEDULES = ["static", "dynamic"]
+CUDA_BLOCKS = [16, 32]
+WORKLOADS = [("blur", 1.0), ("scale", 0.5), ("scale", 2.0)]
 
-# (operation, scale_factor)
-WORKLOADS = [
-    ("blur", 1.0),
-    ("scale", 0.5),
-    ("scale", 2.0),
-]
+CPU_PATTERN = re.compile(
+    r"op=(?P<op>\w+)\s*\|\s*mode=(?P<mode>\w+)\s*\|\s*p=(?P<p>\d+)\s*\|\s*"
+    r"sched=(?P<sched>\w+)\s*\|\s*scale=(?P<scale>[\d.]+)\s*\|\s*"
+    r"median=(?P<median>[\d.]+)\s*ms\s*\|\s*range=(?P<range>[\d.]+)\s*ms\s*\|\s*"
+    r"max_diff=(?P<max_diff>-?\d+)"
+)
 
-OUTPUT_PATTERN = re.compile(
-    r"op=(?P<op>\w+)\s*\|\s*"
-    r"mode=(?P<mode>\w+)\s*\|\s*"
-    r"p=(?P<p>\d+)\s*\|\s*"
-    r"sched=(?P<sched>\w+)\s*\|\s*"
+GPU_PATTERN = re.compile(
+    r"op=(?P<op>\w+)\s*\|\s*mode=cuda\s*\|\s*block=(?P<block>\d+x\d+)\s*\|\s*"
     r"scale=(?P<scale>[\d.]+)\s*\|\s*"
-    r"median=(?P<median>[\d.]+)\s*ms\s*\|\s*"
-    r"range=(?P<range>[\d.]+)\s*ms\s*\|\s*"
+    r"kernel_median=(?P<k_med>[\d.]+)\s*ms\s*\|\s*kernel_range=(?P<k_rng>[\d.]+)\s*ms\s*\|\s*"
+    r"total_median=(?P<t_med>[\d.]+)\s*ms\s*\|\s*total_range=(?P<t_rng>[\d.]+)\s*ms\s*\|\s*"
     r"max_diff=(?P<max_diff>-?\d+)"
 )
 
 
-def run_single(
-    binary: str,
-    pgm_path: Path,
-    op: str,
-    mode: str,
-    threads: int,
-    sched: str,
-    scale: float,
-) -> dict:
-    """Invoke the benchmark binary once and parse its timing summary line."""
-    cmd = [
-        binary,
-        str(pgm_path),
-        op,
-        mode,
-        str(threads),
-        sched,
-        f"{scale:.2f}",
-    ]
+def run_cmd(cmd: list[str], png_dest: Path | None = None) -> str:
+    """Execute a benchmark run; optionally save its PGM output as a PNG."""
+    tmp_pgm = None
+    if png_dest is not None:
+        png_dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_pgm = png_dest.with_suffix(".tmp.pgm")
+        cmd = [*cmd, str(tmp_pgm)]
+
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
+        if tmp_pgm and tmp_pgm.exists():
+            tmp_pgm.unlink()
         raise RuntimeError(
-            f"Benchmark failed (exit {proc.returncode}) for {' '.join(cmd)}:\n"
-            f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+            f"Command failed ({proc.returncode}): {' '.join(cmd)}\n"
+            f"{proc.stderr}\n{proc.stdout}"
         )
 
-    match = OUTPUT_PATTERN.search(proc.stdout)
-    if not match:
-        raise ValueError(f"Could not parse output line:\n{proc.stdout}")
+    if tmp_pgm is not None and tmp_pgm.exists():
+        with Image.open(tmp_pgm) as im:
+            im.save(png_dest)
+        tmp_pgm.unlink()
 
-    max_diff = int(match.group("max_diff"))
-    if max_diff != 0:
-        raise AssertionError(
-            f"Pixel mismatch (max_diff={max_diff}) on {pgm_path.name} "
-            f"[{op}, {mode}, p={threads}, sched={sched}, scale={scale}]"
-        )
+    return proc.stdout
 
-    return {
-        "median_ms": float(match.group("median")),
-        "range_ms": float(match.group("range")),
-        "max_diff": max_diff,
-    }
+
+def make_png_path(img_dir: Path, img_class: str, res: int, op: str, scale: float, mode: str) -> Path:
+    scale_tag = f"{scale:.1f}".replace(".", "p")
+    return img_dir / f"{img_class}_{res}_{op}_{scale_tag}x_{mode}.png"
+
+
+def sweep_cpu(binary: str, data_dir: Path, img_dir: Path | None) -> list[dict]:
+    rows = []
+    for img_class in IMAGE_CLASSES:
+        for res in RESOLUTIONS:
+            pgm = data_dir / f"{img_class}_{res}.pgm"
+            for op, scale in WORKLOADS:
+                seq_png = make_png_path(img_dir, img_class, res, op, scale, "seq") if img_dir else None
+                out = run_cmd([binary, str(pgm), op, "seq", "1", "static", f"{scale:.2f}"], png_dest=seq_png)
+                m = CPU_PATTERN.search(out)
+                if not m or int(m.group("max_diff")) != 0:
+                    raise AssertionError(f"Verification failed on {out}")
+                t_seq = float(m.group("median"))
+                rows.append({
+                    "image_class": img_class, "resolution": f"{res}x{res}",
+                    "operation": op, "scale": scale, "mode": "seq",
+                    "threads": 1, "schedule": "none",
+                    "median_ms": f"{t_seq:.4f}", "range_ms": m.group("range"),
+                    "speedup": "1.0000", "efficiency": "1.0000", "max_diff": 0,
+                })
+                print(f"[SEQ] {img_class}_{res} {op} ({scale}x): {t_seq:.4f} ms")
+
+                saved_omp_png = False
+                for sched in SCHEDULES:
+                    for p in THREAD_COUNTS:
+                        omp_png = (
+                            make_png_path(img_dir, img_class, res, op, scale, "omp")
+                            if (img_dir and not saved_omp_png)
+                            else None
+                        )
+                        out = run_cmd(
+                            [binary, str(pgm), op, "omp", str(p), sched, f"{scale:.2f}"],
+                            png_dest=omp_png,
+                        )
+                        if omp_png is not None:
+                            saved_omp_png = True
+
+                        m = CPU_PATTERN.search(out)
+                        if not m or int(m.group("max_diff")) != 0:
+                            raise AssertionError(f"Verification failed on {out}")
+                        t_omp = float(m.group("median"))
+                        spd = t_seq / t_omp
+                        rows.append({
+                            "image_class": img_class, "resolution": f"{res}x{res}",
+                            "operation": op, "scale": scale, "mode": "omp",
+                            "threads": p, "schedule": sched,
+                            "median_ms": f"{t_omp:.4f}", "range_ms": m.group("range"),
+                            "speedup": f"{spd:.4f}", "efficiency": f"{spd / p:.4f}", "max_diff": 0,
+                        })
+                        print(f"[OMP] {img_class}_{res} {op} ({scale}x) p={p} {sched}: {t_omp:.4f} ms ({spd:.2f}x)")
+    return rows
+
+
+def sweep_cuda(binary: str, data_dir: Path, img_dir: Path | None) -> list[dict]:
+    rows = []
+    for img_class in IMAGE_CLASSES:
+        for res in RESOLUTIONS:
+            pgm = data_dir / f"{img_class}_{res}.pgm"
+            for op, scale in WORKLOADS:
+                saved_cuda_png = False
+                for b in CUDA_BLOCKS:
+                    cuda_png = (
+                        make_png_path(img_dir, img_class, res, op, scale, "cuda")
+                        if (img_dir and not saved_cuda_png)
+                        else None
+                    )
+                    out = run_cmd([binary, str(pgm), op, str(b), f"{scale:.2f}"], png_dest=cuda_png)
+                    if cuda_png is not None:
+                        saved_cuda_png = True
+
+                    m = GPU_PATTERN.search(out)
+                    if not m or int(m.group("max_diff")) != 0:
+                        raise AssertionError(f"CUDA verification failed on {out}")
+                    rows.append({
+                        "image_class": img_class, "resolution": f"{res}x{res}",
+                        "operation": op, "scale": scale, "mode": "cuda",
+                        "block_size": m.group("block"),
+                        "kernel_median_ms": m.group("k_med"),
+                        "kernel_range_ms": m.group("k_rng"),
+                        "total_median_ms": m.group("t_med"),
+                        "total_range_ms": m.group("t_rng"),
+                        "max_diff": 0,
+                    })
+                    print(
+                        f"[CUDA] {img_class}_{res} {op} ({scale}x) {b}x{b}: "
+                        f"kernel={m.group('k_med')} ms | total={m.group('t_med')} ms"
+                    )
+    return rows
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run full CDA 4125 CPU/OpenMP benchmark sweep.")
-    parser.add_argument("--binary", default="./bench_cpu", help="Path to compiled CPU/OpenMP executable")
-    parser.add_argument("--data-dir", type=Path, default=Path("data"), help="Directory containing .pgm datasets")
-    parser.add_argument("--out", type=Path, default=Path("results/raw_timings.csv"), help="Output CSV path")
+    parser = argparse.ArgumentParser(description="Run CDA 4125 CPU or CUDA benchmarks.")
+    parser.add_argument("--target", choices=["cpu", "cuda"], required=True)
+    parser.add_argument("--binary", required=True, help="Path to bench_cpu or bench_gpu")
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--out", type=Path, required=True, help="Output CSV path")
+    parser.add_argument(
+        "--img-dir",
+        type=Path,
+        default=Path("results/images"),
+        help="Folder to save output PNGs (default: results/images)",
+    )
+    parser.add_argument("--no-images", action="store_true", help="Skip saving PNG outputs")
     args = parser.parse_args()
 
-    binary_path = Path(args.binary)
-    if not binary_path.exists() and not Path(f"{args.binary}.exe").exists():
-        print(f"[ERROR] Executable not found: {args.binary}. Compile bench_cpu first.", file=sys.stderr)
-        sys.exit(1)
-
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    rows = []
+    img_dir = None if args.no_images else args.img_dir
 
-    for img_class in IMAGE_CLASSES:
-        for res in RESOLUTIONS:
-            pgm_path = args.data_dir / f"{img_class}_{res}.pgm"
-            if not pgm_path.exists():
-                print(f"[ERROR] Missing dataset {pgm_path}. Run scripts/prepare_datasets.py first.", file=sys.stderr)
-                sys.exit(1)
+    rows = (
+        sweep_cpu(args.binary, args.data_dir, img_dir)
+        if args.target == "cpu"
+        else sweep_cuda(args.binary, args.data_dir, img_dir)
+    )
 
-            for op, scale in WORKLOADS:
-                # 1. Sequential baseline (p = 1)
-                seq_res = run_single(args.binary, pgm_path, op, "seq", 1, "static", scale)
-                t_seq = seq_res["median_ms"]
-
-                rows.append({
-                    "image_class": img_class,
-                    "resolution": f"{res}x{res}",
-                    "pixels": res * res,
-                    "operation": op,
-                    "scale": scale,
-                    "mode": "seq",
-                    "threads": 1,
-                    "schedule": "none",
-                    "median_ms": f"{t_seq:.4f}",
-                    "range_ms": f"{seq_res['range_ms']:.4f}",
-                    "speedup": "1.0000",
-                    "efficiency": "1.0000",
-                    "max_diff": seq_res["max_diff"],
-                })
-                print(f"[SEQ] {img_class}_{res} | {op} (scale={scale}) -> {t_seq:.4f} ms")
-
-                # 2. OpenMP sweep across p in {1, 2, 4, 8} and static vs dynamic
-                for sched in SCHEDULES:
-                    for p in THREAD_COUNTS:
-                        omp_res = run_single(args.binary, pgm_path, op, "omp", p, sched, scale)
-                        t_omp = omp_res["median_ms"]
-                        speedup = t_seq / t_omp if t_omp > 0 else 0.0
-                        efficiency = speedup / p
-
-                        rows.append({
-                            "image_class": img_class,
-                            "resolution": f"{res}x{res}",
-                            "pixels": res * res,
-                            "operation": op,
-                            "scale": scale,
-                            "mode": "omp",
-                            "threads": p,
-                            "schedule": sched,
-                            "median_ms": f"{t_omp:.4f}",
-                            "range_ms": f"{omp_res['range_ms']:.4f}",
-                            "speedup": f"{speedup:.4f}",
-                            "efficiency": f"{efficiency:.4f}",
-                            "max_diff": omp_res["max_diff"],
-                        })
-                        print(
-                            f"[OMP] {img_class}_{res} | {op} (scale={scale}) | "
-                            f"p={p} {sched:<7} -> {t_omp:.4f} ms (Speedup={speedup:.2f}x)"
-                        )
-
-    fieldnames = [
-        "image_class", "resolution", "pixels", "operation", "scale",
-        "mode", "threads", "schedule", "median_ms", "range_ms",
-        "speedup", "efficiency", "max_diff",
-    ]
     with open(args.out, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
 
-    print(f"\n[DONE] Saved {len(rows)} benchmark configurations to {args.out}")
+    print(f"\n[DONE] Wrote {len(rows)} rows to {args.out}")
+    if img_dir:
+        print(f"[DONE] Saved output PNGs to {img_dir}/")
 
 
 if __name__ == "__main__":
