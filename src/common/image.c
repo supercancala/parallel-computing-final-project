@@ -7,6 +7,7 @@ GrayImage *image_create(int width, int height) {
     GrayImage *img = (GrayImage *)malloc(sizeof(GrayImage));
     if (!img) return NULL;
     img->width = width;
+    img->channels = 1;
     img->height = height;
     img->data = (uint8_t *)calloc((size_t)width * (size_t)height, sizeof(uint8_t));
     if (!img->data) {

@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
 
     /* 1 untimed warm-up pass (initializes CUDA context) */
     CudaTiming t_warm = {0.0f, 0.0f};
-    int rc = is_scale ? nearest_scale_cuda(src, dst, scale, block_size, &t_warm)
+    int rc = is_scale ? nearest_neighbor_cuda(src, dst, scale, block_size, &t_warm)
                       : gaussian_blur_cuda(src, dst, block_size, &t_warm);
     if (rc != 0) {
         image_free(src); image_free(ref); image_free(dst);
@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
     double k_times[TRIALS], t_times[TRIALS];
     for (int i = 0; i < TRIALS; ++i) {
         CudaTiming t = {0.0f, 0.0f};
-        rc = is_scale ? nearest_scale_cuda(src, dst, scale, block_size, &t)
+        rc = is_scale ? nearest_neighbor_cuda(src, dst, scale, block_size, &t)
                       : gaussian_blur_cuda(src, dst, block_size, &t);
         if (rc != 0) {
             image_free(src); image_free(ref); image_free(dst);

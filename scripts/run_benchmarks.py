@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import csv
+import io
 import re
 import subprocess
 from pathlib import Path
@@ -58,7 +59,9 @@ def run_cmd(cmd: list[str], png_dest: Path | None = None) -> str:
         )
 
     if tmp_pgm is not None and tmp_pgm.exists():
-        with Image.open(tmp_pgm) as im:
+        # Decode from memory: Pillow memory-maps raw PGM files, and on Windows a
+        # live mapping blocks the unlink below (WinError 32).
+        with Image.open(io.BytesIO(tmp_pgm.read_bytes())) as im:
             im.save(png_dest)
         tmp_pgm.unlink()
 

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* extern "C" so the CUDA (C++) driver links against the C implementations. */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,28 +17,17 @@ typedef struct {
     uint8_t *data;
 } GrayImage;
 
-/* Allocates a zero-initialized WxH image. On failure, returns data == NULL. */
-GrayImage image_create(int width, int height);
+/* Allocates a zero-initialized WxH image on the heap. Returns NULL on failure. */
+GrayImage *image_create(int width, int height);
 
-/* Frees pixel memory and resets the struct. Safe to call on an empty image. */
+/* Frees the pixel buffer and the struct. Safe to call with NULL. */
 void image_free(GrayImage *img);
 
-/*
- * Pixel-wise comparison: max and mean absolute difference.
- * Returns 0 on success, -1 if the images are missing or differ in size.
- */
-int image_compare(const GrayImage *a, const GrayImage *b,
-                  int *max_diff, double *mean_diff);
+/* Loads a binary 8-bit PGM (P5, maxval 255). Returns NULL on failure. */
+GrayImage *image_load_pgm(const char *path);
 
-/*
- * Loads a PGM (P2/P5) or PPM (P3/P6) file as a single-channel image.
- * Color is converted to gray (BT.601 luma); 16-bit samples are rescaled to
- * 8-bit. Returns 0 on success, -1 on error (message printed to stderr).
- */
-int image_load(const char *path, GrayImage *out);
-
-/* Saves as binary PGM (P5). Returns 0 on success, -1 on error. */
-int image_save(const char *path, const GrayImage *img);
+/* Saves as binary PGM (P5). Returns 0 on success, -1 on failure. */
+int image_save_pgm(const char *path, const GrayImage *img);
 
 #ifdef __cplusplus
 }

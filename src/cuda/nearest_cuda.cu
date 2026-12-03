@@ -42,15 +42,15 @@ __global__ static void nearest_scale_kernel(const uint8_t *__restrict__ in,
     out[(size_t)oy * dst_w + ox] = in[(size_t)sy * src_w + sx];
 }
 
-extern "C" int nearest_scale_cuda(const GrayImage *src, GrayImage *dst, float scale,
+extern "C" int nearest_neighbor_cuda(const GrayImage *src, GrayImage *dst, float scale,
                                   int block_size, CudaTiming *timing) {
     if (!src || !dst || !src->data || !dst->data || !(scale > 0.0f) ||
         src->width <= 0 || src->height <= 0 || dst->width <= 0 || dst->height <= 0) {
-        fprintf(stderr, "nearest_scale_cuda: invalid arguments\n");
+        fprintf(stderr, "nearest_neighbor_cuda: invalid arguments\n");
         return -1;
     }
     if (block_size != 16 && block_size != 32) {
-        fprintf(stderr, "nearest_scale_cuda: block size must be 16 or 32 (got %d)\n",
+        fprintf(stderr, "nearest_neighbor_cuda: block size must be 16 or 32 (got %d)\n",
                 block_size);
         return -1;
     }
